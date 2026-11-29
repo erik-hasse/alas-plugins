@@ -1,0 +1,72 @@
+{
+  "id": "dev.agent-quotas.alas",
+  "name": "Agent Quotas",
+  "summary": "Claude and Codex quotas, meters and reset times in the workspace footer.",
+  "author": "Erik Hasse",
+  "authorGitHub": "erik-hasse",
+  "icon": "gauge.with.dots.needle.67percent",
+  "version": "2.0.1",
+  "api": 19,
+  "entry": "plugin.js",
+  "capabilities": [
+    "workspace.read",
+    "timers",
+    "process.exec"
+  ],
+  "processes": [
+    {
+      "id": "claude",
+      "command": [
+        "/usr/bin/ruby",
+        "--disable-gems",
+        "-e",
+        "require 'json'\nrequire 'open3'\nrequire 'timeout'\nrequire 'time'\n\n# Only quota data crosses the plugin process boundary.\ndef exchange(program, arguments)\n  Open3.popen2(program, *arguments, chdir: '/', err: File::NULL) do |input, output, child|\n    begin\n      Timeout.timeout(25) { yield input, output }\n    ensure\n      input.close\n      unless child.join(0.5)\n        Process.kill('TERM', child.pid) rescue nil\n        Process.kill('KILL', child.pid) rescue nil unless child.join(1)\n      end\n    end\n  end\nend\n\ndef receive(output)\n  output.each_line do |line|\n    message = JSON.parse(line)\n    return message if yield message\n  end\n  raise IOError, 'CLI closed'\nend\ndef claude_limits\n  args = %w[-p --input-format stream-json --output-format stream-json --verbose --no-session-persistence --strict-mcp-config]\n  args += ['--setting-sources', 'user', '--settings', '{\"disableAllHooks\":true}', '--tools', '']\n  exchange('claude', args) do |input, output|\n    input.puts JSON.generate(type: 'control_request', request_id: 'quota', request: {subtype: 'get_usage', skip_behaviors: true})\n    reply = receive(output) { |m| m['type'] == 'control_response' && m.dig('response', 'request_id') == 'quota' }\n    limits = reply.dig('response', 'response', 'rate_limits') || {}\n    fable = Array(limits['model_scoped']).find { |row| row['display_name'].to_s.casecmp('Fable').zero? }\n    windows = {}\n    {'5h' => limits['five_hour'], '7d' => limits['seven_day'], 'Fable' => fable}.each do |label, window|\n      next unless window && window['utilization'].is_a?(Numeric)\n      reset = window['resets_at']\n      windows[label] = {used: window['utilization'], reset: reset && Time.iso8601(reset).to_i * 1000}\n    end\n    windows\n  end\nend\n\nrequire 'digest'\nrequire 'net/http'\n\n# Use the same per-profile login item as Claude Code. Only this subprocess\n# handles the credential. The host sees the final quota measurements.\ndef claude_login\n  profile = ENV.fetch('CLAUDE_SECURESTORAGE_CONFIG_DIR') { ENV['CLAUDE_CONFIG_DIR'] }\n  suffix = profile.to_s.empty? ? '' : '-' + Digest::SHA256.hexdigest(profile.unicode_normalize(:nfc))[0, 8]\n  require 'etc'\n  raw, status = Open3.capture2('/usr/bin/security', 'find-generic-password',\n    '-a', Etc.getpwuid.name, '-s', \"Claude Code-credentials#{suffix}\", '-w', err: File::NULL)\n  if status.success?\n    raw = [raw.strip].pack('H*') if raw.strip.match?(/\\A(?:[0-9a-fA-F]{2})+\\z/)\n    login = JSON.parse(raw)['claudeAiOauth']\n    return login if login && !login['accessToken'].to_s.empty?\n  end\n  dir = profile.to_s.empty? ? File.expand_path('~/.claude') : profile\n  file = File.join(dir, '.credentials.json')\n  JSON.parse(File.binread(file))['claudeAiOauth'] if File.file?(file)\nend\n\ndef add_window(windows, label, used, reset)\n  return unless used.is_a?(Numeric) && (0..100).cover?(used)\n  millis = case reset\n           when String then Time.iso8601(reset).to_i * 1000\n           when Numeric then reset > 1e12 ? reset.to_i : reset.to_i * 1000\n           end\n  windows[label] = {used: used, reset: millis}\nend\n\ndef reported_windows(data)\n  windows = {}\n  {'five_hour' => '5h', 'seven_day' => '7d', 'fable_weekly' => 'Fable',\n   'fable_seven_day' => 'Fable', 'seven_day_fable' => 'Fable'}.each do |key, label|\n    row = data[key]\n    add_window(windows, label, row['utilization'] || row['used_percentage'], row['resets_at']) if row.is_a?(Hash)\n  end\n  Array(data['model_scoped']).each do |row|\n    next unless row.is_a?(Hash) && row['display_name'].to_s.strip.casecmp('Fable').zero?\n    add_window(windows, 'Fable', row['utilization'], row['resets_at'])\n  end\n  Array(data['limits']).each do |row|\n    next unless row.is_a?(Hash)\n    label = case row['kind']\n            when 'session' then '5h'\n            when 'weekly_all' then '7d'\n            when 'weekly_scoped' then 'Fable' if row.dig('scope', 'model', 'display_name').to_s.strip.casecmp('Fable').zero?\n            end\n    add_window(windows, label, row['percent'], row['resets_at']) if label\n  end\n  windows\nend\n\ndef account_cache\n  root = ENV['CLAUDE_CONFIG_DIR']\n  path = root.to_s.empty? ? File.expand_path('~/.claude.json') : File.join(root, '.claude.json')\n  return unless File.file?(path)\n  config = JSON.parse(File.read(path))\n  cached = config['cachedUsageUtilization']\n  owner = config.dig('oauthAccount', 'accountUuid')\n  return unless owner && cached && cached['accountUuid'] == owner && cached['fetchedAtMs'].is_a?(Numeric)\n  windows = reported_windows(cached['utilization'] || {})\n  {windows: windows, observed: cached['fetchedAtMs']} unless windows.empty?\nrescue IOError, SystemCallError, JSON::ParserError\n  nil\nend\n\ndef claude_reading\n  login = claude_login\n  token = login && login['accessToken']\n  return {active: false} if login && login['subscriptionType'].to_s.downcase == 'free'\n  if token && !token.empty?\n    uri = URI('https://api.anthropic.com/api/oauth/usage')\n    request = Net::HTTP::Get.new(uri)\n    request['Authorization'] = 'Bearer ' + token\n    request['anthropic-beta'] = 'oauth-2025-04-20'\n    request['User-Agent'] = 'Alas-Agent-Quotas/2.0'\n    response = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: 5, read_timeout: 10) { |http| http.request(request) }\n    if response.code == '200'\n      windows = reported_windows(JSON.parse(response.body))\n      return {windows: windows, observed: Time.now.to_i * 1000} unless windows.empty?\n      return {active: false}\n    elsif %w[401 403].include?(response.code)\n      return {active: false}\n    elsif response.code == '429'\n      retry_after = response['Retry-After'].to_s\n      delay = Integer(retry_after, exception: false)\n      unless delay\n        retry_date = Time.httpdate(retry_after) rescue nil\n        delay = retry_date ? retry_date.to_i - Time.now.to_i : 300\n      end\n      return (account_cache || {error: 'Anthropic temporarily limited usage checks.'}).merge(retryAt: (Time.now.to_i + [delay, 60].max) * 1000)\n    end\n  end\n  unless token && !token.empty?\n    # A previous account's cache can survive logout. Only a current CLI\n    # subscription can supply a headless reading without a local OAuth token.\n    auth = exchange('claude', %w[auth status --json]) { |_input, output| JSON.parse(output.read) }\n    return {active: false} unless auth['loggedIn'] && auth['authMethod'] == 'claude.ai' &&\n      ![nil, '', 'free'].include?(auth['subscriptionType'])\n  end\n  cached = account_cache if token && !token.empty?\n  return cached if cached && (Time.now.to_i * 1000 - cached[:observed]).between?(0, 300_000)\n  windows = claude_limits rescue {}\n  return {windows: windows, observed: Time.now.to_i * 1000} unless windows.empty?\n  cached || {error: 'Claude usage is unavailable. Check the active Claude Code login.'}\nend\n\nif $PROGRAM_NAME == __FILE__\n  begin\n    puts JSON.generate(claude_reading)\n  rescue Errno::ENOENT\n    puts JSON.generate(active: false)\n  rescue StandardError\n    puts JSON.generate(error: 'Could not read Claude usage. Check the connection and Claude Code login.')\n  end\nend\n"
+      ]
+    },
+    {
+      "id": "codex",
+      "command": [
+        "/usr/bin/ruby",
+        "--disable-gems",
+        "-e",
+        "require 'json'\nrequire 'open3'\nrequire 'timeout'\nrequire 'time'\n\n# Only quota data crosses the plugin process boundary.\ndef exchange(program, arguments)\n  Open3.popen2(program, *arguments, chdir: '/', err: File::NULL) do |input, output, child|\n    begin\n      Timeout.timeout(25) { yield input, output }\n    ensure\n      input.close\n      unless child.join(0.5)\n        Process.kill('TERM', child.pid) rescue nil\n        Process.kill('KILL', child.pid) rescue nil unless child.join(1)\n      end\n    end\n  end\nend\n\ndef receive(output)\n  output.each_line do |line|\n    message = JSON.parse(line)\n    return message if yield message\n  end\n  raise IOError, 'CLI closed'\nend\ndef codex_windows(limits)\n  windows = {}\n  %w[primary secondary].each do |key|\n    window = limits[key]\n    next unless window\n    label = {300 => '5h', 10080 => '7d'}[window['windowDurationMins']]\n    next unless label\n    windows[label] = {used: window['usedPercent'], reset: window['resetsAt']&.*(1000)}\n  end\n  windows\nend\n\ndef codex_reading\n  exchange('codex', %w[app-server --listen stdio://]) do |input, output|\n    input.puts JSON.generate(id: 1, method: 'initialize', params: {clientInfo: {name: 'alas_quotas', version: '2'}})\n    reply = receive(output) { |m| m['id'] == 1 }\n    raise IOError unless reply['result']\n    input.puts JSON.generate(method: 'initialized')\n    input.puts JSON.generate(id: 2, method: 'account/read', params: {refreshToken: false})\n    reply = receive(output) { |m| m['id'] == 2 }\n    account = reply.fetch('result').fetch('account')\n    return {active: false} unless account && account['type'] == 'chatgpt' && account['planType'] != 'free'\n\n    input.puts JSON.generate(id: 3, method: 'account/rateLimits/read', params: {})\n    reply = receive(output) { |m| m['id'] == 3 }\n    limits = reply.fetch('result').fetch('rateLimits')\n    plan = limits['planType'] || account['planType']\n    return {active: false} if [nil, 'free', 'unknown'].include?(plan)\n    {windows: codex_windows(limits), observed: Time.now.to_i * 1000}\n  end\nend\n\nif $PROGRAM_NAME == __FILE__\n  begin\n    puts JSON.generate(codex_reading)\n  rescue Errno::ENOENT\n    puts JSON.generate(active: false)\n  rescue StandardError\n    puts JSON.generate(error: 'Codex reported no account limits. Check your Codex CLI sign-in.')\n  end\nend\n"
+      ]
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "quotas",
+        "title": "Agent Quotas",
+        "icon": "gauge.with.dots.needle.67percent",
+        "location": "right"
+      }
+    ],
+    "commands": [
+      {
+        "id": "open",
+        "title": "Show Agent Quotas",
+        "slots": [
+          "palette",
+          "repo.menu"
+        ],
+        "opens": "quotas"
+      },
+      {
+        "id": "refresh",
+        "title": "Refresh Agent Quotas",
+        "slots": [
+          "palette"
+        ]
+      }
+    ]
+  },
+  "settings": [
+    {
+      "key": "showUsed",
+      "title": "Show % used (off shows % remaining)",
+      "type": "bool",
+      "default": true
+    }
+  ]
+}
