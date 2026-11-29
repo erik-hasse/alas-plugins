@@ -17,7 +17,6 @@ function host(project = { id: "project" }) {
   vm.runInContext(script, context);
   const deliver = data => context.handle(JSON.stringify({ jsonrpc: "2.0", ...data }));
   deliver({ id: 0, method: "alas/activate", params: { project: {name:"Project", ...project}, api:19 } });
-  deliver({id: sent.find(m => m.method === "storage/get").id, result:{value:null}});
   assert.deepEqual(sent[0], { jsonrpc: "2.0", id: 0, result: {} });
   const runs = () => sent.filter(msg => msg.method === "process/run");
   return {
@@ -31,7 +30,7 @@ function host(project = { id: "project" }) {
     footer: () => sent.findLast(msg => msg.method === "footer/set").params.items,
     panel: () => sent.findLast(msg => msg.method === "view/render").params.root.child.children,
     reply: (provider, usage, exit = 0) => {
-      const id = runs().findLast(msg => msg.params.id === provider).id;
+      const id = runs().findLast(msg => msg.params.id === "quota" && msg.params.stdin === provider).id;
       deliver({ id, result: { exit, stderr:"", stdout: JSON.stringify({ observed: time, windows: usage, ...usage?.meta }) } });
     },
   };
@@ -106,16 +105,4 @@ test("switching projects clears the footer and background replies cannot restore
   const remote = host({id:"r",host:"ssh"});
   remote.select(true);
   assert.equal(remote.runs().length, 0);
-});
-
-test("a shared Claude retry deadline suppresses polling and manual refresh across projects", () => {
-  const h = host();
-  h.deliver({method:"storage/changed", params:{scope:"plugin", key:"claudeRetryAt"}});
-  h.deliver({id:h.sent.findLast(m => m.method === "storage/get").id, result:{value:epoch + 10 * minute}});
-  h.select(true);
-  h.click();
-  assert.deepEqual(h.runs().map(m => m.params.id), ["codex"]);
-  assert.deepEqual(h.footer(), []);
-  h.tick(10 * minute);
-  assert.equal(h.runs().at(-1).params.id, "claude");
 });

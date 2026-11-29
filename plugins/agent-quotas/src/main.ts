@@ -1,5 +1,5 @@
 import {
-  definePlugin, getSettings, processRun, renderPanel, setFooter, setTimer, storageGet, storageSet,
+  definePlugin, getSettings, processRun, renderPanel, setFooter, setTimer,
   type FooterItem, type Node, type ProcessResult, type Tone,
 } from "@alas/plugin";
 
@@ -17,10 +17,6 @@ interface Provider {
 }
 
 const providers: Provider[] = [{ id: "claude", name: "Claude" }, { id: "codex", name: "Codex" }];
-const retryKey = "claudeRetryAt";
-let retryAt = 0;
-let retryRequest: number;
-let backoffLoaded = false;
 let worktree: string | undefined;
 let remote = false;
 let showUsed = true;
@@ -95,10 +91,6 @@ function applyReading(provider: Provider, result: ProcessResult): void {
   let reading;
   try { reading = JSON.parse(result.stdout); } catch { return; }
   if (!reading || typeof reading !== "object") return;
-  if (provider.id === "claude" && Number.isSafeInteger(reading.retryAt) && reading.retryAt > Math.max(retryAt, Date.now())) {
-    retryAt = reading.retryAt;
-    storageSet(retryKey, retryAt, "plugin");
-  }
   // Keep the last measurement's original timestamp on a temporary failure.
   if (reading.active === false) provider.sample = undefined;
   else if (Number.isFinite(reading.observed) && reading.windows && typeof reading.windows === "object") {
@@ -110,11 +102,11 @@ function refresh(force = false): void {
   if (worktree && !remote) {
     const now = Date.now();
     for (const p of providers) {
-      if (p.busy || (p.id === "claude" && (!backoffLoaded || now < retryAt))) continue;
+      if (p.busy) continue;
       if (!force && p.lastAttempt !== undefined && now >= p.lastAttempt && now - p.lastAttempt < 5 * minute) continue;
       p.lastAttempt = now;
       p.busy = true;
-      processRun(p.id, worktree, {}, ({ result }) => {
+      processRun("quota", worktree, { stdin: p.id }, ({ result }) => {
         p.busy = false;
         if (result) applyReading(p, result);
         if (worktree) render();
@@ -129,7 +121,6 @@ definePlugin({
     switch (event.type) {
       case "activate":
         remote = !!event.host;
-        retryRequest = storageGet(retryKey, "plugin");
         getSettings();
         setTimer("clock", 60, true);
         render();
@@ -139,15 +130,6 @@ definePlugin({
         if (worktree !== selected) { worktree = selected; refresh(); }
         break;
       }
-      case "stored":
-        if (event.id !== retryRequest) break;
-        if (typeof event.value === "number" && Number.isSafeInteger(event.value)) retryAt = Math.max(retryAt, event.value);
-        backoffLoaded = true;
-        if (worktree) refresh();
-        break;
-      case "storageChanged":
-        if (event.key === retryKey) retryRequest = storageGet(retryKey, "plugin");
-        break;
       case "settings":
         showUsed = event.values.showUsed !== false;
         render();

@@ -102,7 +102,9 @@ export type Capability =
   /** API 7. */
   | "session.context"
   /** API 12: the usage history, in every project with `scope: "all"`. */
-  | "usage.read";
+  | "usage.read"
+  /** API 19: show status items and commands at the bottom of the workspace. */
+  | "workspace.footer";
 
 /**
  * `session.*` need `session.read`, `run.*` `runs.read`, `review.changed` `review.read`, `turn.finished` `usage.read`,
@@ -862,7 +864,7 @@ export interface FooterItem {
   trailing?: boolean;
 }
 
-/** Replaces this instance's footer items. An empty array clears them. */
+/** API 19, capability `workspace.footer`: replaces this instance's footer items. An empty array clears them. */
 export function setFooter(items: FooterItem[]): void {
   sendNotification("footer/set", { items });
 }
