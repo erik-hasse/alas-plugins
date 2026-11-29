@@ -1,8 +1,10 @@
 """Read subscription quota windows through the account's installed CLI."""
 import json
+import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -10,7 +12,7 @@ from datetime import datetime
 
 @contextmanager
 def session(argv):
-    with subprocess.Popen(argv, cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, encoding="utf-8") as child:
         try:
             yield child
@@ -87,7 +89,7 @@ def claude_windows(limits):
 
 
 def claude():
-    status = subprocess.run(["claude", "auth", "status", "--json"], cwd="/", stdin=subprocess.DEVNULL,
+    status = subprocess.run(["claude", "auth", "status", "--json"], stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
     auth = json.loads(status.stdout)
     if not auth["loggedIn"] or auth.get("authMethod") != "claude.ai" or auth.get("subscriptionType") in (None, "", "free"):
@@ -114,7 +116,12 @@ if __name__ == "__main__":
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(25)
     try:
-        result = {"claude": claude, "codex": codex}[sys.stdin.read().strip()]()
+        provider = {"claude": claude, "codex": codex}[sys.stdin.read().strip()]
+        # The CLIs use their working directory for project discovery, even for account queries.
+        with tempfile.TemporaryDirectory(prefix="alas-agent-quotas-") as directory:
+            os.chdir(directory)
+            os.environ["PWD"] = os.getcwd()
+            result = provider()
     except FileNotFoundError:
         result = {"active": False}
     except (OSError, EOFError, KeyError, TypeError, ValueError, subprocess.SubprocessError):

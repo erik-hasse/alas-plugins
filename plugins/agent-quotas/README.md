@@ -9,7 +9,7 @@ Requires Python 3 on the login PATH, the CLI for each subscription you want to s
 - **workspace.read** selects the current local worktree. SSH projects do not start readers.
 - **workspace.footer** lets the plugin put status items and commands at the bottom of the workspace. The Alas approval sheet lists this permission.
 - **timers** checks for changes every minute. Each provider is polled at most once every five minutes unless you refresh manually.
-- **process.exec** runs a fixed Python 3 helper. Claude Code handles authentication. The helper runs `claude auth status --json` and asks the CLI for `get_usage`. A CLI version that does not report quota windows leaves Claude hidden. Codex reads its subscription and limits through `codex app-server`. Both exchanges finish without starting a model turn.
+- **process.exec** runs a fixed Python 3 helper. Claude Code handles authentication. The helper runs `claude auth status --json` and asks the CLI for `get_usage`. A CLI version that does not report quota windows leaves Claude hidden. Codex reads its subscription and limits through `codex app-server`. Each provider check starts its CLI in a fresh, private temporary directory, which the helper removes afterward. Both exchanges finish without starting a model turn. The quota reader needs no access to Photos or Music.
 
 Only fresh measurements appear, including genuine 0% usage. A sign-out clears the provider. A transient error can retain its last reading until the quota resets or the sample reaches the 15-minute freshness limit. The footer disappears when no current quotas are available.
 

@@ -1,6 +1,9 @@
 import io
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -21,6 +24,33 @@ class ReaderTests(unittest.TestCase):
         processes = json.loads((ROOT / "plugin.json").read_text())["processes"]
         self.assertEqual(processes, [{"id": "quota", "command": [
             "python3", "-I", "-c", (ROOT / "readers/quotas.py").read_text()]}])
+
+    def test_provider_processes_start_in_an_empty_private_directory(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace).resolve()
+            log = root / "invocations"
+            for name in ("claude", "codex"):
+                stub = root / name
+                stub.write_text(f"#!{sys.executable}\n" + """import json, os, sys
+from pathlib import Path
+with open(os.environ["PROBE_LOG"], "a") as log:
+    print(json.dumps([Path(sys.argv[0]).name, sys.argv[1], os.getcwd(), os.environ["PWD"],
+                      os.listdir(), os.stat(".").st_mode & 0o777]), file=log)
+if sys.argv[1] == "auth":
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}))
+""")
+                stub.chmod(0o700)
+            env = dict(os.environ, PATH=str(root), PWD=str(root), PROBE_LOG=str(log))
+            for provider in ("claude", "codex"):
+                subprocess.run([sys.executable, "-I", str(ROOT / "readers/quotas.py")], input=provider,
+                               cwd=root, env=env, text=True, capture_output=True, check=True, timeout=10)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual([(c[0], c[1]) for c in calls],
+                             [("claude", "auth"), ("claude", "-p"), ("codex", "app-server")])
+            for _, _, cwd, pwd, entries, mode in calls:
+                self.assertNotIn(cwd, ("/", str(root)))
+                self.assertEqual((pwd, entries, mode), (cwd, [], 0o700))
+                self.assertFalse(Path(cwd).exists())
 
     def test_claude_uses_only_the_usage_control_request_and_keeps_model_limits_distinct(self):
         limits = {"five_hour": {"utilization": 0}, "seven_day": {"utilization": 48}, "model_scoped": [
